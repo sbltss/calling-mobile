@@ -1,0 +1,473 @@
+// status: idle → registered → ringing → waiting → connecting → in-call → ended
+import React, { useState, useRef, useEffect, useCallback } from 'react';
+import {
+  View,
+  Text,
+  TextInput,
+  TouchableOpacity,
+  ScrollView,
+  StyleSheet,
+  Vibration,
+  SafeAreaView,
+  Platform,
+} from 'react-native';
+import { Picker } from '@react-native-picker/picker';
+import { RTCView } from 'react-native-webrtc';
+import { io } from 'socket.io-client';
+import { useWebRTC } from '../hooks/useWebRTC';
+import { SOCKET_URL, EMERGENCY_TYPES } from '../constants';
+
+// Ring pattern: 500ms on, 300ms off, 500ms on, 3000ms off — repeat
+const RING_PATTERN = [500, 300, 500, 3000];
+
+export default function CitizenScreen({ onBack }) {
+  const [status, setStatus] = useState('idle');
+  const [form, setForm] = useState({
+    name: '',
+    emergencyType: EMERGENCY_TYPES[0],
+    description: '',
+  });
+  const [callMode, setCallMode] = useState('voice');
+  const [queuePosition, setQueuePosition] = useState(null);
+  const [agentName, setAgentName] = useState('');
+  const [callId, setCallId] = useState(null);
+  const [connectionState, setConnectionState] = useState('');
+  const [error, setError] = useState('');
+
+  const socketRef = useRef(null);
+  const callIdRef = useRef(null);
+  const isVibratingRef = useRef(false);
+
+  const {
+    createPeerConnection,
+    getLocalStream,
+    addStreamToPeer,
+    createAnswer,
+    addIceCandidate,
+    hangup,
+    localStream,
+    remoteStream,
+  } = useWebRTC({ onConnectionState: setConnectionState });
+
+  // Keep a ref in sync so socket callbacks always see the latest callId
+  useEffect(() => { callIdRef.current = callId; }, [callId]);
+
+  const startVibration = useCallback(() => {
+    if (isVibratingRef.current) return;
+    isVibratingRef.current = true;
+    Vibration.vibrate(RING_PATTERN, true);
+  }, []);
+
+  const stopVibration = useCallback(() => {
+    isVibratingRef.current = false;
+    Vibration.cancel();
+  }, []);
+
+  const handleJoin = useCallback(() => {
+    if (!form.name.trim()) { setError('Please enter your name.'); return; }
+    setError('');
+
+    const socket = io(SOCKET_URL, { transports: ['websocket'] });
+    socketRef.current = socket;
+
+    socket.on('citizen:registered', ({ callId: id, position }) => {
+      setCallId(id);
+      setQueuePosition(position);
+      setStatus('registered');
+      startVibration();
+    });
+
+    socket.on('citizen:position', ({ position }) => setQueuePosition(position));
+
+    socket.on('citizen:ringing', ({ agentName: name }) => {
+      setAgentName(name);
+      setStatus('ringing');
+    });
+
+    socket.on('citizen:waiting', () => setStatus('waiting'));
+
+    socket.on('call:incoming', ({ agentName: name }) => {
+      stopVibration();
+      setAgentName(name);
+      setStatus('connecting');
+    });
+
+    socket.on('call:offer', async ({ callId: id, offer }) => {
+      createPeerConnection((candidate) => {
+        socket.emit('call:ice-candidate', { callId: id, candidate });
+      });
+      const stream = await getLocalStream(callMode === 'video').catch(() => null);
+      if (stream) addStreamToPeer(stream);
+      const answer = await createAnswer(offer);
+      socket.emit('call:answer', { callId: id, answer });
+      setStatus('in-call');
+    });
+
+    socket.on('call:ice-candidate', ({ candidate }) => addIceCandidate(candidate));
+
+    socket.on('call:ended', () => {
+      hangup();
+      setStatus('ended');
+    });
+
+    socket.on('error', ({ message }) => setError(message));
+
+    socket.emit('citizen:register', form);
+  }, [form, callMode, startVibration, stopVibration, createPeerConnection, getLocalStream, addStreamToPeer, createAnswer, addIceCandidate, hangup]);
+
+  const handleHangup = useCallback(() => {
+    const id = callIdRef.current;
+    if (id && socketRef.current) {
+      socketRef.current.emit('call:hangup', { callId: id });
+    }
+    hangup();
+    setStatus('ended');
+  }, [hangup]);
+
+  const handleReset = useCallback(() => {
+    stopVibration();
+    socketRef.current?.disconnect();
+    socketRef.current = null;
+    setStatus('idle');
+    setCallId(null);
+    setQueuePosition(null);
+    setAgentName('');
+    setError('');
+    setConnectionState('');
+  }, [stopVibration]);
+
+  // Cleanup on unmount
+  useEffect(() => {
+    return () => {
+      stopVibration();
+      socketRef.current?.disconnect();
+    };
+  }, [stopVibration]);
+
+  return (
+    <SafeAreaView style={styles.safe}>
+      <ScrollView contentContainerStyle={styles.scroll} keyboardShouldPersistTaps="handled">
+
+        {/* ── Header ── */}
+        <View style={styles.header}>
+          <TouchableOpacity onPress={onBack} style={styles.backBtn} hitSlop={8}>
+            <Text style={styles.backText}>← Back</Text>
+          </TouchableOpacity>
+          <View style={[styles.badge, styles.badgeRed]}>
+            <Text style={styles.badgeText}>EMERGENCY</Text>
+          </View>
+          <Text style={styles.headerTitle}>Emergency Call Center</Text>
+          <Text style={styles.headerSub}>Connect with an emergency response agent</Text>
+        </View>
+
+        {/* ── idle ── */}
+        {status === 'idle' && (
+          <View style={styles.card}>
+            <Text style={styles.cardTitle}>Report an Emergency</Text>
+
+            {!!error && (
+              <View style={styles.alertError}>
+                <Text style={styles.alertText}>{error}</Text>
+              </View>
+            )}
+
+            <Text style={styles.label}>Your Name *</Text>
+            <TextInput
+              style={styles.input}
+              value={form.name}
+              onChangeText={(v) => setForm((f) => ({ ...f, name: v }))}
+              placeholder="Enter your full name"
+              placeholderTextColor="#6b7280"
+            />
+
+            <Text style={styles.label}>Emergency Type</Text>
+            <View style={styles.pickerWrapper}>
+              <Picker
+                selectedValue={form.emergencyType}
+                onValueChange={(v) => setForm((f) => ({ ...f, emergencyType: v }))}
+                style={styles.picker}
+                dropdownIconColor="#9ca3af"
+              >
+                {EMERGENCY_TYPES.map((t) => (
+                  <Picker.Item key={t} label={t} value={t} color={Platform.OS === 'ios' ? '#e5e7eb' : '#e5e7eb'} />
+                ))}
+              </Picker>
+            </View>
+
+            <Text style={styles.label}>Brief Description</Text>
+            <TextInput
+              style={[styles.input, styles.textarea]}
+              value={form.description}
+              onChangeText={(v) => setForm((f) => ({ ...f, description: v }))}
+              placeholder="Describe your situation briefly..."
+              placeholderTextColor="#6b7280"
+              multiline
+              numberOfLines={3}
+              textAlignVertical="top"
+            />
+
+            <Text style={styles.label}>Call Mode</Text>
+            <View style={styles.radioGroup}>
+              {['voice', 'video'].map((mode) => (
+                <TouchableOpacity
+                  key={mode}
+                  style={[styles.radioBtn, callMode === mode && styles.radioBtnActive]}
+                  onPress={() => setCallMode(mode)}
+                  activeOpacity={0.7}
+                >
+                  <Text style={[styles.radioText, callMode === mode && styles.radioTextActive]}>
+                    {mode === 'voice' ? 'Voice Only' : 'Voice + Video'}
+                  </Text>
+                </TouchableOpacity>
+              ))}
+            </View>
+
+            <TouchableOpacity style={[styles.btn, styles.btnRed]} onPress={handleJoin} activeOpacity={0.8}>
+              <Text style={styles.btnText}>Call Emergency Services</Text>
+            </TouchableOpacity>
+          </View>
+        )}
+
+        {/* ── registered (in queue) ── */}
+        {status === 'registered' && (
+          <View style={styles.card}>
+            <Text style={styles.cardTitle}>You are in the queue</Text>
+            <View style={styles.positionBox}>
+              <Text style={styles.positionNumber}>{queuePosition}</Text>
+              <Text style={styles.positionLabel}>your place in line</Text>
+            </View>
+            {queuePosition === 1
+              ? <Text style={styles.textGreen}>You're next — an agent will connect momentarily.</Text>
+              : <Text style={styles.textMuted}>An agent will connect with you shortly. Stay on the line.</Text>
+            }
+            <Text style={styles.emergencyType}>
+              Emergency: <Text style={styles.bold}>{form.emergencyType}</Text>
+            </Text>
+            <TouchableOpacity style={[styles.btn, styles.btnOutline]} onPress={handleReset} activeOpacity={0.7}>
+              <Text style={styles.btnOutlineText}>Cancel</Text>
+            </TouchableOpacity>
+          </View>
+        )}
+
+        {/* ── ringing ── */}
+        {status === 'ringing' && (
+          <View style={styles.card}>
+            <Text style={styles.ringingTitle}>Ringing...</Text>
+            <Text style={styles.ringingAgent}>{agentName}</Text>
+            <Text style={styles.textMuted}>Waiting for the agent to accept your call</Text>
+            <Text style={styles.emergencyType}>
+              Emergency: <Text style={styles.bold}>{form.emergencyType}</Text>
+            </Text>
+            <TouchableOpacity style={[styles.btn, styles.btnOutline]} onPress={handleReset} activeOpacity={0.7}>
+              <Text style={styles.btnOutlineText}>Cancel</Text>
+            </TouchableOpacity>
+          </View>
+        )}
+
+        {/* ── waiting (priority hold — no queue position) ── */}
+        {status === 'waiting' && (
+          <View style={styles.card}>
+            <Text style={styles.cardTitle}>Waiting for an Available Agent</Text>
+            <Text style={styles.textMuted}>
+              All agents are currently busy. You will be connected as soon as one becomes available — please stay on the line.
+            </Text>
+            <Text style={styles.emergencyType}>
+              Emergency: <Text style={styles.bold}>{form.emergencyType}</Text>
+            </Text>
+            <TouchableOpacity style={[styles.btn, styles.btnOutline]} onPress={handleReset} activeOpacity={0.7}>
+              <Text style={styles.btnOutlineText}>Cancel</Text>
+            </TouchableOpacity>
+          </View>
+        )}
+
+        {/* ── connecting ── */}
+        {status === 'connecting' && (
+          <View style={styles.card}>
+            <Text style={styles.cardTitle}>Agent Connected!</Text>
+            <Text style={styles.agentFoundName}>{agentName}</Text>
+            <Text style={styles.textMuted}>Establishing secure call...</Text>
+          </View>
+        )}
+
+        {/* ── in-call ── */}
+        {status === 'in-call' && (
+          <View style={styles.card}>
+            <View style={styles.callHeader}>
+              <View style={styles.liveBadge}>
+                <Text style={styles.liveBadgeText}>LIVE</Text>
+              </View>
+              <Text style={styles.callTitle}>In call with {agentName}</Text>
+              {!!connectionState && <Text style={styles.connState}>{connectionState}</Text>}
+            </View>
+
+            {callMode === 'video' ? (
+              <View style={styles.videoContainer}>
+                {remoteStream && (
+                  <RTCView
+                    streamURL={remoteStream.toURL()}
+                    style={styles.remoteVideo}
+                    objectFit="cover"
+                  />
+                )}
+                {localStream && (
+                  <RTCView
+                    streamURL={localStream.toURL()}
+                    style={styles.localVideo}
+                    objectFit="cover"
+                    zOrder={1}
+                    mirror
+                  />
+                )}
+              </View>
+            ) : (
+              <View style={styles.voiceIndicator}>
+                <Text style={styles.voiceIcon}>🔊</Text>
+                <Text style={styles.voiceText}>Voice call in progress</Text>
+                {/* Remote audio plays automatically via the WebRTC track */}
+                {remoteStream && (
+                  <RTCView streamURL={remoteStream.toURL()} style={styles.hiddenView} />
+                )}
+              </View>
+            )}
+
+            <TouchableOpacity style={[styles.btn, styles.btnRed]} onPress={handleHangup} activeOpacity={0.8}>
+              <Text style={styles.btnText}>Hang Up</Text>
+            </TouchableOpacity>
+          </View>
+        )}
+
+        {/* ── ended ── */}
+        {status === 'ended' && (
+          <View style={styles.card}>
+            <Text style={styles.cardTitle}>Call Ended</Text>
+            <Text style={styles.textMuted}>Thank you. Help is on the way.</Text>
+            <TouchableOpacity style={[styles.btn, styles.btnPrimary]} onPress={handleReset} activeOpacity={0.8}>
+              <Text style={styles.btnText}>New Call</Text>
+            </TouchableOpacity>
+          </View>
+        )}
+
+      </ScrollView>
+    </SafeAreaView>
+  );
+}
+
+const styles = StyleSheet.create({
+  safe: { flex: 1, backgroundColor: '#0a0a0f' },
+  scroll: { padding: 16, paddingBottom: 48 },
+
+  // Header
+  header: { alignItems: 'center', marginBottom: 20 },
+  backBtn: { alignSelf: 'flex-start', marginBottom: 12, padding: 4 },
+  backText: { color: '#9ca3af', fontSize: 14 },
+  badge: { paddingHorizontal: 10, paddingVertical: 4, borderRadius: 6, marginBottom: 8 },
+  badgeRed: { backgroundColor: '#dc2626' },
+  badgeText: { color: '#fff', fontSize: 11, fontWeight: '700', letterSpacing: 1 },
+  headerTitle: { fontSize: 22, fontWeight: '700', color: '#f9fafb', textAlign: 'center' },
+  headerSub: { fontSize: 13, color: '#9ca3af', textAlign: 'center', marginTop: 4 },
+
+  // Card
+  card: { backgroundColor: '#111827', borderRadius: 16, padding: 20, gap: 12 },
+  cardTitle: { fontSize: 18, fontWeight: '700', color: '#f9fafb' },
+
+  // Alert
+  alertError: { backgroundColor: '#450a0a', borderRadius: 8, padding: 12 },
+  alertText: { color: '#fca5a5', fontSize: 13 },
+
+  // Form
+  label: { fontSize: 13, color: '#9ca3af', fontWeight: '600' },
+  input: {
+    backgroundColor: '#1f2937',
+    borderRadius: 10,
+    paddingHorizontal: 14,
+    paddingVertical: 12,
+    color: '#e5e7eb',
+    fontSize: 15,
+    borderWidth: 1,
+    borderColor: '#374151',
+  },
+  textarea: { minHeight: 80 },
+  pickerWrapper: {
+    backgroundColor: '#1f2937',
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: '#374151',
+    overflow: 'hidden',
+  },
+  picker: { color: '#e5e7eb', height: 52 },
+
+  // Radio buttons
+  radioGroup: { flexDirection: 'row', gap: 10 },
+  radioBtn: {
+    flex: 1,
+    paddingVertical: 11,
+    borderRadius: 8,
+    alignItems: 'center',
+    backgroundColor: '#1f2937',
+    borderWidth: 1,
+    borderColor: '#374151',
+  },
+  radioBtnActive: { borderColor: '#3b82f6', backgroundColor: '#1e3a5f' },
+  radioText: { color: '#9ca3af', fontSize: 13, fontWeight: '600' },
+  radioTextActive: { color: '#60a5fa' },
+
+  // Buttons
+  btn: { paddingVertical: 15, borderRadius: 12, alignItems: 'center', marginTop: 4 },
+  btnRed: { backgroundColor: '#dc2626' },
+  btnPrimary: { backgroundColor: '#2563eb' },
+  btnOutline: { borderWidth: 1, borderColor: '#374151' },
+  btnText: { color: '#fff', fontSize: 16, fontWeight: '700' },
+  btnOutlineText: { color: '#9ca3af', fontSize: 15, fontWeight: '600' },
+
+  // Queue position
+  positionBox: { alignItems: 'center', paddingVertical: 16 },
+  positionNumber: { fontSize: 72, fontWeight: '800', color: '#3b82f6', lineHeight: 80 },
+  positionLabel: { fontSize: 13, color: '#9ca3af', marginTop: 4 },
+
+  // Status text
+  textMuted: { fontSize: 14, color: '#6b7280', lineHeight: 22 },
+  textGreen: { fontSize: 14, color: '#22c55e', lineHeight: 22 },
+  emergencyType: { fontSize: 13, color: '#9ca3af' },
+  bold: { fontWeight: '700', color: '#e5e7eb' },
+
+  // Ringing
+  ringingTitle: { fontSize: 26, fontWeight: '700', color: '#f9fafb', textAlign: 'center' },
+  ringingAgent: { fontSize: 18, color: '#60a5fa', textAlign: 'center', fontWeight: '600' },
+
+  // Connecting
+  agentFoundName: { fontSize: 22, color: '#60a5fa', fontWeight: '700', textAlign: 'center' },
+
+  // In-call
+  callHeader: { flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 8 },
+  liveBadge: { backgroundColor: '#dc2626', paddingHorizontal: 8, paddingVertical: 3, borderRadius: 4 },
+  liveBadgeText: { color: '#fff', fontSize: 11, fontWeight: '700' },
+  callTitle: { fontSize: 16, fontWeight: '700', color: '#f9fafb', flex: 1 },
+  connState: { fontSize: 12, color: '#6b7280' },
+
+  // Video
+  videoContainer: { height: 300, borderRadius: 12, overflow: 'hidden', backgroundColor: '#000' },
+  remoteVideo: { flex: 1 },
+  localVideo: {
+    position: 'absolute',
+    bottom: 10,
+    right: 10,
+    width: 90,
+    height: 130,
+    borderRadius: 8,
+    borderWidth: 2,
+    borderColor: '#374151',
+    backgroundColor: '#000',
+  },
+
+  // Voice
+  voiceIndicator: {
+    alignItems: 'center',
+    paddingVertical: 36,
+    backgroundColor: '#1f2937',
+    borderRadius: 12,
+    gap: 10,
+  },
+  voiceIcon: { fontSize: 40 },
+  voiceText: { color: '#9ca3af', fontSize: 14 },
+  hiddenView: { width: 1, height: 1, opacity: 0 },
+});
